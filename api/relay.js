@@ -79,6 +79,9 @@ export default async function handler(req, res) {
     res.setHeader('Content-Type', upstream.headers.get('content-type') || 'application/json; charset=utf-8');
     return res.send(text);
   } catch (err) {
-    return res.status(502).json({ error: err?.message || 'Upstream fetch failed' });
+    return res.status(502).json({
+      error: err?.message || 'Upstream fetch failed',
+      cause: err?.cause?.code || err?.cause?.message || String(err?.cause || ''),
+    });
   }
 }
