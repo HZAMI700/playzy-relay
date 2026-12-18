@@ -32,6 +32,7 @@ function httpsRequest(targetUrl, method, headers, body) {
       (upstream) => {
         const chunks = [];
         upstream.on('data', (c) => chunks.push(c));
+        upstream.on('error', reject);
         upstream.on('end', () => {
           resolve({
             status: upstream.statusCode || 502,
