@@ -332,21 +332,26 @@ async function requestWithRotatingProxies(targetUrl, method, headers, body) {
     refreshProxies(false).catch(() => {});
   }
 
-  // 1. Fast path: try proven-good proxies first (up to 2 sequentially, 4.5s timeout each)
-  for (const proxy of [...verifiedGood].slice(0, 2)) {
+  // 1. Fast path: race top 3 proven-good proxies in parallel (returns in ~1-2s!)
+  const fastBatch = [...verifiedGood].slice(0, 3);
+  if (fastBatch.length > 0) {
     try {
-      const out = await httpsViaProxy(proxy, targetUrl, method, headers, body, 4500);
-      if (out.status === 200) {
-        promoteProxy(proxy);
-        return out;
-      }
-      if (out.status === 403 || out.status === 406 || out.status === 429 || out.status === 440) {
-        evictProxy(proxy.id);
-        continue;
-      }
-      return out;
+      return await Promise.any(
+        fastBatch.map(async (proxy) => {
+          const out = await httpsViaProxy(proxy, targetUrl, method, headers, body, 5000);
+          if (out.status === 200) {
+            promoteProxy(proxy);
+            return out;
+          }
+          if (out.status === 403 || out.status === 406 || out.status === 429 || out.status === 440) {
+            evictProxy(proxy.id);
+            throw new Error(`Blocked ${out.status}`);
+          }
+          return out;
+        }),
+      );
     } catch {
-      evictProxy(proxy.id);
+      // Fall through to connectPool race
     }
   }
 
