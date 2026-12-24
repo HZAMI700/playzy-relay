@@ -35,10 +35,11 @@ function buildProbeHeaders(method, path, body, token = null) {
 
 let probeToken = null;
 async function probeProxyFor200(proxy) {
+  const t0 = Date.now();
   try {
     if (!probeToken) {
       const loginPath = '/wefeed-mobile-bff/user-api/visitor-login';
-      const loginRes = await httpsViaProxy(proxy, `https://api6.aoneroom.com${loginPath}`, 'POST', buildProbeHeaders('POST', loginPath, '{}'), '{}', 4500);
+      const loginRes = await httpsViaProxy(proxy, `https://api6.aoneroom.com${loginPath}`, 'POST', buildProbeHeaders('POST', loginPath, '{}'), '{}', 3500);
       if (loginRes.status === 200) {
         const dec = JSON.parse(loginRes.text);
         probeToken = dec?.data?.token || dec?.token || null;
@@ -47,8 +48,13 @@ async function probeProxyFor200(proxy) {
     if (!probeToken) return false;
     const sp = '/wefeed-mobile-bff/subject-api/search/v2';
     const sb = JSON.stringify({ keyword: 'Avatar', page: 1, perPage: 1, subjectType: 0 });
-    const res = await httpsViaProxy(proxy, `https://api6.aoneroom.com${sp}`, 'POST', buildProbeHeaders('POST', sp, sb, probeToken), sb, 4500);
-    return res.status === 200 && res.text.includes('"subjects"');
+    const t1 = Date.now();
+    const res = await httpsViaProxy(proxy, `https://api6.aoneroom.com${sp}`, 'POST', buildProbeHeaders('POST', sp, sb, probeToken), sb, 3500);
+    if (res.status === 200 && res.text.includes('"subjects"')) {
+      proxy.latencyMs = Date.now() - t1;
+      return true;
+    }
+    return false;
   } catch {
     return false;
   }
@@ -168,10 +174,10 @@ async function refreshProxies(forceFetch = false) {
       }
     }
 
-    // Probe batches in parallel to stock verifiedGood (>= 6 proven 200 OK proxies on aoneroom.com)
-    const batchSize = 40;
+    // Probe batches in parallel to stock verifiedGood (>= 10 fast proven 200 OK proxies)
+    const batchSize = 45;
     let rounds = 0;
-    while (verifiedGood.length < 6 && rawProxyList.length > 0 && rounds < 6) {
+    while (verifiedGood.length < 10 && rawProxyList.length > 0 && rounds < 6) {
       rounds++;
       const batch = rawProxyList.splice(0, batchSize);
       const checks = await Promise.all(
@@ -185,6 +191,7 @@ async function refreshProxies(forceFetch = false) {
           verifiedGood.push(ok);
         }
       }
+      verifiedGood.sort((a, b) => (a.latencyMs || 9999) - (b.latencyMs || 9999));
     }
   } finally {
     isRefreshing = false;
@@ -321,26 +328,30 @@ function evictProxy(id) {
   connectPool = connectPool.filter((p) => p.id !== id);
 }
 
-function promoteProxy(proxy) {
-  verifiedGood = [proxy, ...verifiedGood.filter((p) => p.id !== proxy.id)].slice(0, 15);
+function promoteProxy(proxy, latencyMs) {
+  if (typeof latencyMs === 'number') proxy.latencyMs = latencyMs;
+  verifiedGood = [proxy, ...verifiedGood.filter((p) => p.id !== proxy.id)]
+    .sort((a, b) => (a.latencyMs || 9999) - (b.latencyMs || 9999))
+    .slice(0, 15);
 }
 
 async function requestWithRotatingProxies(targetUrl, method, headers, body) {
   if (verifiedGood.length === 0 && connectPool.length < 6) {
     await refreshProxies(false);
-  } else if (connectPool.length < 10) {
+  } else if (verifiedGood.length < 6) {
     refreshProxies(false).catch(() => {});
   }
 
-  // 1. Fast path: race top 3 proven-good proxies in parallel (returns in ~1-2s!)
-  const fastBatch = [...verifiedGood].slice(0, 3);
+  // 1. Fast path: race top 4 fastest proven-good proxies in parallel
+  const fastBatch = [...verifiedGood].slice(0, 4);
   if (fastBatch.length > 0) {
     try {
       return await Promise.any(
         fastBatch.map(async (proxy) => {
-          const out = await httpsViaProxy(proxy, targetUrl, method, headers, body, 5000);
+          const t0 = Date.now();
+          const out = await httpsViaProxy(proxy, targetUrl, method, headers, body, 4500);
           if (out.status === 200) {
-            promoteProxy(proxy);
+            promoteProxy(proxy, Date.now() - t0);
             return out;
           }
           if (out.status === 403 || out.status === 406 || out.status === 429 || out.status === 440) {
@@ -351,7 +362,7 @@ async function requestWithRotatingProxies(targetUrl, method, headers, body) {
         }),
       );
     } catch {
-      // Fall through to connectPool race
+      // Fall through to second verifiedGood batch or refresh
     }
   }
 
