@@ -335,7 +335,7 @@ function promoteProxy(proxy, latencyMs) {
     .slice(0, 15);
 }
 
-async function requestWithRotatingProxies(targetUrl, method, headers, body) {
+export async function requestWithRotatingProxies(targetUrl, method, headers, body) {
   if (verifiedGood.length === 0 && connectPool.length < 6) {
     await refreshProxies(false);
   } else if (verifiedGood.length < 6) {
