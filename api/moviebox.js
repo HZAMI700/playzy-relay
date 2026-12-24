@@ -104,20 +104,18 @@ async function getToken(force = false) {
 
 async function mbRequest(method, pathAndQuery, body = null) {
   let tok = await getToken(false);
-  for (const host of MB_HOSTS.slice(0, 2)) {
-    const url = `${host}${pathAndQuery}`;
-    try {
-      let out = await requestWithRotatingProxies(url, method, mbHeaders(method, url, body, tok), body);
-      if (out.status === 401 || out.status === 403 || out.status === 441) {
-        tok = await getToken(true);
-        out = await requestWithRotatingProxies(url, method, mbHeaders(method, url, body, tok), body);
-      }
-      if (out.status >= 200 && out.status < 300) {
-        const dec = JSON.parse(out.text);
-        if (dec && typeof dec === 'object') return dec;
-      }
-    } catch {}
-  }
+  const url = `${MB_HOSTS[0]}${pathAndQuery}`;
+  try {
+    let out = await requestWithRotatingProxies(url, method, mbHeaders(method, url, body, tok), body);
+    if (out.status === 401 || out.status === 403 || out.status === 441) {
+      tok = await getToken(true);
+      out = await requestWithRotatingProxies(url, method, mbHeaders(method, url, body, tok), body);
+    }
+    if (out.status >= 200 && out.status < 300) {
+      const dec = JSON.parse(out.text);
+      if (dec && typeof dec === 'object') return dec;
+    }
+  } catch {}
   return {};
 }
 
@@ -230,11 +228,8 @@ export async function handleSeasons(subjectId) {
   const cKey = `seasons:${subjectId}`;
   const cached = cacheGet(cKey);
   if (cached) return cached;
-  const [r1, r2] = await Promise.all([
-    mbRequest('GET', `/wefeed-mobile-bff/subject-api/season-list?subjectId=${encodeURIComponent(subjectId)}`),
-    mbRequest('GET', `/wefeed-mobile-bff/subject-api/get?subjectId=${encodeURIComponent(subjectId)}`),
-  ]);
-  const raw = r1?.data?.seasons || r2?.data?.resource?.seasons || r2?.data?.seasons || [];
+  const res = await mbRequest('GET', `/wefeed-mobile-bff/subject-api/season-info?subjectId=${encodeURIComponent(subjectId)}`);
+  const raw = res?.data?.seasons || [];
   const seasons = [];
   for (const s of raw) {
     const seNum = Number(s?.se || 1);
@@ -261,12 +256,15 @@ export async function handleDownloads(subjectId, se = 0, ep = 0) {
   if (cached) return cached;
 
   const v2Path = `/wefeed-mobile-bff/subject-api/resource/v2?subjectId=${encodeURIComponent(subjectId)}&page=1&perPage=20&all=0&startPosition=1&endPosition=1&pagerMode=2&resolution=0&se=${se}&epFrom=${ep}&epTo=${ep}&isVip=true`;
-  const v1Path = (se > 0 || ep > 0)
-    ? `/wefeed-mobile-bff/subject-api/resource?subjectId=${encodeURIComponent(subjectId)}&se=${se}&ep=${ep}&page=1&perPage=20`
-    : `/wefeed-mobile-bff/subject-api/resource?subjectId=${encodeURIComponent(subjectId)}&page=1&perPage=20`;
-
-  const [v2, v1] = await Promise.all([mbRequest('GET', v2Path), mbRequest('GET', v1Path)]);
-  const items = [...(v2?.data?.list || []), ...(v1?.data?.list || [])];
+  const v2 = await mbRequest('GET', v2Path);
+  let items = v2?.data?.list || [];
+  if (items.length === 0) {
+    const v1Path = (se > 0 || ep > 0)
+      ? `/wefeed-mobile-bff/subject-api/resource?subjectId=${encodeURIComponent(subjectId)}&se=${se}&ep=${ep}&page=1&perPage=20`
+      : `/wefeed-mobile-bff/subject-api/resource?subjectId=${encodeURIComponent(subjectId)}&page=1&perPage=20`;
+    const v1 = await mbRequest('GET', v1Path);
+    items = v1?.data?.list || [];
+  }
 
   const downloads = [];
   const subMap = {};
