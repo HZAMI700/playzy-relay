@@ -366,41 +366,16 @@ async function requestWithRotatingProxies(targetUrl, method, headers, body) {
     }
   }
 
-  // 2. Parallel race: race up to 8 candidates from connectPool concurrently (resolves in ~1-3s!)
-  const batch = connectPool.splice(0, 8);
-  if (batch.length > 0) {
+  // 2. Parallel race: grab 12 fresh proxies from rawProxyList if verifiedGood failed
+  const freshBatch = rawProxyList.splice(0, 12);
+  if (freshBatch.length > 0) {
     try {
       const winner = await Promise.any(
-        batch.map(async (proxy) => {
-          const out = await httpsViaProxy(proxy, targetUrl, method, headers, body, 5500);
-          if (out.status === 200) {
-            promoteProxy(proxy);
-            return out;
-          }
-          if (out.status === 403 || out.status === 406 || out.status === 429 || out.status === 440) {
-            evictProxy(proxy.id);
-            throw new Error(`Blocked ${out.status}`);
-          }
-          return out;
-        }),
-      );
-      if (connectPool.length < 10) refreshProxies(false).catch(() => {});
-      return winner;
-    } catch {
-      // All 8 in batch failed/blocked; trigger background refresh
-      refreshProxies(rawProxyList.length < 50).catch(() => {});
-    }
-  }
-
-  // 3. Second parallel race if more candidates exist
-  const batch2 = connectPool.splice(0, 8);
-  if (batch2.length > 0) {
-    try {
-      return await Promise.any(
-        batch2.map(async (proxy) => {
+        freshBatch.map(async (proxy) => {
+          const t0 = Date.now();
           const out = await httpsViaProxy(proxy, targetUrl, method, headers, body, 5000);
           if (out.status === 200) {
-            promoteProxy(proxy);
+            promoteProxy(proxy, Date.now() - t0);
             return out;
           }
           if (out.status === 403 || out.status === 406 || out.status === 429 || out.status === 440) {
@@ -410,6 +385,8 @@ async function requestWithRotatingProxies(targetUrl, method, headers, body) {
           return out;
         }),
       );
+      if (verifiedGood.length < 6) refreshProxies(false).catch(() => {});
+      return winner;
     } catch {
       refreshProxies(rawProxyList.length < 50).catch(() => {});
     }
