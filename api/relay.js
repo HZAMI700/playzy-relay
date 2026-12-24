@@ -270,54 +270,80 @@ function promoteProxy(proxy) {
 }
 
 async function requestWithRotatingProxies(targetUrl, method, headers, body) {
-  if (verifiedGood.length === 0 && connectPool.length < 5) {
+  if (verifiedGood.length === 0 && connectPool.length < 6) {
     await refreshProxies(false);
-  } else if (connectPool.length < 8) {
+  } else if (connectPool.length < 10) {
     refreshProxies(false).catch(() => {});
   }
 
-  // Try proven-good proxies first, then connectPool candidates
-  const candidates = [];
-  const seen = new Set();
-  for (const p of [...verifiedGood, ...connectPool]) {
-    if (!seen.has(p.id)) {
-      seen.add(p.id);
-      candidates.push(p);
-    }
-  }
-
-  let lastResult = null;
-  let lastError = null;
-  const maxAttempts = Math.min(candidates.length, 8);
-
-  for (let i = 0; i < maxAttempts; i++) {
-    const proxy = candidates[i];
+  // 1. Fast path: try proven-good proxies first (up to 2 sequentially, 4.5s timeout each)
+  for (const proxy of [...verifiedGood].slice(0, 2)) {
     try {
-      const out = await httpsViaProxy(proxy, targetUrl, method, headers, body, 7000);
+      const out = await httpsViaProxy(proxy, targetUrl, method, headers, body, 4500);
       if (out.status === 200) {
         promoteProxy(proxy);
         return out;
       }
       if (out.status === 403 || out.status === 406 || out.status === 429 || out.status === 440) {
         evictProxy(proxy.id);
-        lastResult = out;
         continue;
       }
       return out;
-    } catch (err) {
+    } catch {
       evictProxy(proxy.id);
-      lastError = err;
     }
   }
 
-  // Trigger async refresh if pool ran dry
-  if (verifiedGood.length < 2 || connectPool.length < 8) {
-    refreshProxies(rawProxyList.length < 50).catch(() => {});
+  // 2. Parallel race: race up to 8 candidates from connectPool concurrently (resolves in ~1-3s!)
+  const batch = connectPool.splice(0, 8);
+  if (batch.length > 0) {
+    try {
+      const winner = await Promise.any(
+        batch.map(async (proxy) => {
+          const out = await httpsViaProxy(proxy, targetUrl, method, headers, body, 5500);
+          if (out.status === 200) {
+            promoteProxy(proxy);
+            return out;
+          }
+          if (out.status === 403 || out.status === 406 || out.status === 429 || out.status === 440) {
+            evictProxy(proxy.id);
+            throw new Error(`Blocked ${out.status}`);
+          }
+          return out;
+        }),
+      );
+      if (connectPool.length < 10) refreshProxies(false).catch(() => {});
+      return winner;
+    } catch {
+      // All 8 in batch failed/blocked; trigger background refresh
+      refreshProxies(rawProxyList.length < 50).catch(() => {});
+    }
   }
 
-  if (lastResult) return lastResult;
-  if (lastError) throw lastError;
-  return httpsDirect(targetUrl, method, headers, body, 8000);
+  // 3. Second parallel race if more candidates exist
+  const batch2 = connectPool.splice(0, 8);
+  if (batch2.length > 0) {
+    try {
+      return await Promise.any(
+        batch2.map(async (proxy) => {
+          const out = await httpsViaProxy(proxy, targetUrl, method, headers, body, 5000);
+          if (out.status === 200) {
+            promoteProxy(proxy);
+            return out;
+          }
+          if (out.status === 403 || out.status === 406 || out.status === 429 || out.status === 440) {
+            evictProxy(proxy.id);
+            throw new Error(`Blocked ${out.status}`);
+          }
+          return out;
+        }),
+      );
+    } catch {
+      refreshProxies(rawProxyList.length < 50).catch(() => {});
+    }
+  }
+
+  return httpsDirect(targetUrl, method, headers, body, 6000);
 }
 
 // Kick off initial proxy pool warm-up on startup & keep refreshing every 10 minutes
