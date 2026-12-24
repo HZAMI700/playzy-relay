@@ -1,3 +1,4 @@
+import http from 'node:http';
 import https from 'node:https';
 
 const ALLOWED_HOSTS = new Set([
@@ -12,7 +13,214 @@ const ALLOWED_HOSTS = new Set([
 
 const RELAY_SECRET = 'plz_relay_8f3a9c2d1e7b4a60';
 
-function httpsRequest(targetUrl, method, headers, body) {
+const PROXY_SOURCES = [
+  'https://raw.githubusercontent.com/iplocate/free-proxy-list/main/protocols/http.txt',
+  'https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/http/data.txt',
+  'https://raw.githubusercontent.com/Thordata/awesome-free-proxy-list/main/proxies/http.txt',
+];
+
+let rawProxyList = [];
+let connectPool = [];     // Proxies verified to CONNECT to aoneroom.com:443
+let verifiedGood = [];    // Proxies proven to return 200 (not 403/406) on aoneroom.com
+const badProxies = new Set();
+let lastFetchAt = 0;
+let isRefreshing = false;
+
+function fetchText(url, timeoutMs = 8000) {
+  return new Promise((resolve, reject) => {
+    const req = https.get(url, { timeout: timeoutMs, headers: { 'User-Agent': 'PlayzyRelay/2.0' } }, (res) => {
+      if (res.statusCode !== 200) {
+        res.resume();
+        return reject(new Error(`HTTP ${res.statusCode}`));
+      }
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('error', reject);
+      res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    });
+    req.on('timeout', () => req.destroy(new Error('Timeout')));
+    req.on('error', reject);
+  });
+}
+
+function parseProxyLine(line) {
+  const s = line.trim().replace(/^https?:\/\//i, '');
+  const m = s.match(/^(\d{1,3}(?:\.\d{1,3}){3}):(\d{2,5})$/);
+  if (!m) return null;
+  const port = Number(m[2]);
+  if (port < 1 || port > 65535) return null;
+  return { host: m[1], port, id: `${m[1]}:${port}` };
+}
+
+function shuffle(arr) {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+function testConnect(proxy, targetHost = 'api6.aoneroom.com', timeoutMs = 3500) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (ok) => {
+      if (settled) return;
+      settled = true;
+      resolve(ok);
+    };
+    const req = http.request({
+      host: proxy.host,
+      port: proxy.port,
+      method: 'CONNECT',
+      path: `${targetHost}:443`,
+      timeout: timeoutMs,
+      headers: { Host: `${targetHost}:443` },
+    });
+    req.on('connect', (res, socket) => {
+      socket.destroy();
+      done(res.statusCode === 200);
+    });
+    req.on('timeout', () => {
+      req.destroy();
+      done(false);
+    });
+    req.on('error', () => done(false));
+    req.end();
+  });
+}
+
+async function refreshProxies(forceFetch = false) {
+  if (isRefreshing) return;
+  isRefreshing = true;
+  try {
+    const now = Date.now();
+    if (forceFetch || rawProxyList.length < 50 || now - lastFetchAt > 15 * 60 * 1000) {
+      const seen = new Set();
+      const merged = [];
+      const results = await Promise.allSettled(PROXY_SOURCES.map((u) => fetchText(u, 8000)));
+      for (const r of results) {
+        if (r.status !== 'fulfilled') continue;
+        for (const line of r.value.split(/\r?\n/)) {
+          const p = parseProxyLine(line);
+          if (p && !seen.has(p.id) && !badProxies.has(p.id)) {
+            seen.add(p.id);
+            merged.push(p);
+          }
+        }
+      }
+      if (merged.length > 0) {
+        rawProxyList = shuffle(merged);
+        lastFetchAt = now;
+        if (badProxies.size > 4000) badProxies.clear();
+      }
+    }
+
+    // Probe a batch of candidates for CONNECT support until connectPool has >= 20
+    const batchSize = 35;
+    let rounds = 0;
+    while (connectPool.length < 20 && rawProxyList.length > 0 && rounds < 4) {
+      rounds++;
+      const batch = rawProxyList.splice(0, batchSize);
+      const checks = await Promise.all(
+        batch.map(async (p) => ((await testConnect(p)) ? p : null)),
+      );
+      for (const ok of checks) {
+        if (ok && !badProxies.has(ok.id) && !connectPool.some((x) => x.id === ok.id)) {
+          connectPool.push(ok);
+        }
+      }
+    }
+  } finally {
+    isRefreshing = false;
+  }
+}
+
+function httpsViaProxy(proxy, targetUrl, method, headers, body, timeoutMs = 7000) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(targetUrl);
+    const reqHeaders = { ...headers };
+    if (body !== undefined && method !== 'GET' && method !== 'HEAD') {
+      reqHeaders['Content-Length'] = Buffer.byteLength(body, 'utf8');
+    }
+
+    let settled = false;
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve(val);
+    };
+
+    const connectReq = http.request({
+      host: proxy.host,
+      port: proxy.port,
+      method: 'CONNECT',
+      path: `${u.hostname}:443`,
+      timeout: 4000,
+      headers: { Host: `${u.hostname}:443` },
+    });
+
+    connectReq.on('connect', (res, socket) => {
+      if (res.statusCode !== 200) {
+        socket.destroy();
+        return finish(new Error(`Proxy CONNECT ${res.statusCode}`));
+      }
+
+      const req = https.request(
+        {
+          hostname: u.hostname,
+          port: 443,
+          path: u.pathname + u.search,
+          method,
+          headers: reqHeaders,
+          socket,
+          servername: u.hostname,
+          agent: false,
+          timeout: timeoutMs,
+        },
+        (upstream) => {
+          const chunks = [];
+          upstream.on('data', (c) => chunks.push(c));
+          upstream.on('error', (e) => {
+            socket.destroy();
+            finish(e);
+          });
+          upstream.on('end', () => {
+            socket.destroy();
+            finish(null, {
+              status: upstream.statusCode || 502,
+              contentType: upstream.headers['content-type'] || 'application/json; charset=utf-8',
+              text: Buffer.concat(chunks).toString('utf8'),
+            });
+          });
+        },
+      );
+
+      req.on('timeout', () => {
+        req.destroy(new Error('Upstream timeout'));
+        socket.destroy();
+      });
+      req.on('error', (e) => {
+        socket.destroy();
+        finish(e);
+      });
+
+      if (body !== undefined && method !== 'GET' && method !== 'HEAD') {
+        req.write(body);
+      }
+      req.end();
+    });
+
+    connectReq.on('timeout', () => {
+      connectReq.destroy();
+      finish(new Error('Proxy CONNECT timeout'));
+    });
+    connectReq.on('error', (e) => finish(e));
+    connectReq.end();
+  });
+}
+
+function httpsDirect(targetUrl, method, headers, body, timeoutMs = 8000) {
   return new Promise((resolve, reject) => {
     const u = new URL(targetUrl);
     const reqHeaders = { ...headers };
@@ -27,7 +235,7 @@ function httpsRequest(targetUrl, method, headers, body) {
         method,
         headers: reqHeaders,
         family: 4,
-        timeout: 9000,
+        timeout: timeoutMs,
       },
       (upstream) => {
         const chunks = [];
@@ -42,9 +250,7 @@ function httpsRequest(targetUrl, method, headers, body) {
         });
       },
     );
-    req.on('timeout', () => {
-      req.destroy(new Error('Upstream timeout'));
-    });
+    req.on('timeout', () => req.destroy(new Error('Upstream timeout')));
     req.on('error', reject);
     if (body !== undefined && method !== 'GET' && method !== 'HEAD') {
       req.write(body);
@@ -53,9 +259,80 @@ function httpsRequest(targetUrl, method, headers, body) {
   });
 }
 
+function evictProxy(id) {
+  badProxies.add(id);
+  verifiedGood = verifiedGood.filter((p) => p.id !== id);
+  connectPool = connectPool.filter((p) => p.id !== id);
+}
+
+function promoteProxy(proxy) {
+  verifiedGood = [proxy, ...verifiedGood.filter((p) => p.id !== proxy.id)].slice(0, 15);
+}
+
+async function requestWithRotatingProxies(targetUrl, method, headers, body) {
+  if (verifiedGood.length === 0 && connectPool.length < 5) {
+    await refreshProxies(false);
+  } else if (connectPool.length < 8) {
+    refreshProxies(false).catch(() => {});
+  }
+
+  // Try proven-good proxies first, then connectPool candidates
+  const candidates = [];
+  const seen = new Set();
+  for (const p of [...verifiedGood, ...connectPool]) {
+    if (!seen.has(p.id)) {
+      seen.add(p.id);
+      candidates.push(p);
+    }
+  }
+
+  let lastResult = null;
+  let lastError = null;
+  const maxAttempts = Math.min(candidates.length, 8);
+
+  for (let i = 0; i < maxAttempts; i++) {
+    const proxy = candidates[i];
+    try {
+      const out = await httpsViaProxy(proxy, targetUrl, method, headers, body, 7000);
+      if (out.status === 200) {
+        promoteProxy(proxy);
+        return out;
+      }
+      if (out.status === 403 || out.status === 406 || out.status === 429 || out.status === 440) {
+        evictProxy(proxy.id);
+        lastResult = out;
+        continue;
+      }
+      return out;
+    } catch (err) {
+      evictProxy(proxy.id);
+      lastError = err;
+    }
+  }
+
+  // Trigger async refresh if pool ran dry
+  if (verifiedGood.length < 2 || connectPool.length < 8) {
+    refreshProxies(rawProxyList.length < 50).catch(() => {});
+  }
+
+  if (lastResult) return lastResult;
+  if (lastError) throw lastError;
+  return httpsDirect(targetUrl, method, headers, body, 8000);
+}
+
+// Kick off initial proxy pool warm-up on startup & keep refreshing every 10 minutes
+refreshProxies(true).catch(() => {});
+setInterval(() => refreshProxies(false).catch(() => {}), 10 * 60 * 1000).unref();
+
 export default async function handler(req, res) {
   if (req.method === 'GET') {
-    return res.status(200).json({ ok: true, region: process.env.RENDER_REGION || process.env.VERCEL_REGION || 'unknown' });
+    return res.status(200).json({
+      ok: true,
+      region: process.env.RENDER_REGION || process.env.VERCEL_REGION || 'unknown',
+      verifiedGood: verifiedGood.length,
+      connectPool: connectPool.length,
+      rawRemaining: rawProxyList.length,
+    });
   }
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method not allowed' });
@@ -107,7 +384,7 @@ export default async function handler(req, res) {
   }
 
   try {
-    const out = await httpsRequest(targetUrl, method, headers, body);
+    const out = await requestWithRotatingProxies(targetUrl, method, headers, body);
     res.status(out.status);
     res.setHeader('Content-Type', out.contentType);
     return res.send(out.text);
