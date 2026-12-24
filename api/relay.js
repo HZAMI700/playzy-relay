@@ -1,5 +1,58 @@
 import http from 'node:http';
 import https from 'node:https';
+import crypto from 'node:crypto';
+
+const MB_SECRET = Buffer.from('efa891974eecd3148df63aa611602defd101259ba521022c57ae0566bd8e', 'hex');
+const MB_CERT = '03d4b741632d136bc23e2de4c6adcdb7712f1980b619c183221801730bbd0410';
+const MB_UA = 'com.community.oneroom/50020119 (Linux; U; Android 13; en_US; 23078RKD5C; Build/TQ2A.230405.003; Cronet/135.0.7012.3)';
+
+function buildProbeHeaders(method, path, body, token = null) {
+  const ts = Date.now();
+  const tsStr = String(ts);
+  const rev = tsStr.split('').reverse().join('');
+  const clientToken = `${tsStr},${crypto.createHash('md5').update(rev).digest('hex')}`;
+  const bodyLen = body ? String(Buffer.byteLength(body, 'utf8')) : '';
+  const bodyHash = body ? crypto.createHash('md5').update(body).digest('hex') : '';
+  const canonical = `${method}\napplication/json\napplication/json\n${bodyLen}\n${ts}\n${bodyHash}\n${path}`;
+  const sig = `${ts}|2|${crypto.createHmac('md5', MB_SECRET).update(canonical).digest('base64')}`;
+  const stamp = `${Math.floor(ts / 1000)}${String(ts % 1000).padStart(3, '0')}000123`;
+  const buildTag = `${stamp}.${crypto.createHash('md5').update(`${MB_CERT}oneroom${stamp}`).digest('hex')}`;
+  const ci = JSON.stringify({
+    package_name: 'com.community.oneroom', version_name: '4.0.01.0813.03', version_code: 50020119,
+    os: 'android', os_version: '13', install_ch: 'ps', device_id: 'a1b2c3d4e5f60718293a4b5c6d7e8f90',
+    install_store: 'ps', gaid: '11111111-2222-4333-8444-555555555555', brand: 'Redmi', model: '23078RKD5C',
+    system_language: 'en', net: 'NETWORK_WIFI', region: 'US', timezone: 'Europe/Paris', sp_code: '40401',
+    'X-Play-Mode': '2', 'X-Client-Build': buildTag,
+  });
+  const h = {
+    'User-Agent': MB_UA, Accept: 'application/json', 'Content-Type': 'application/json',
+    'x-client-token': clientToken, 'x-tr-signature': sig, 'x-client-build': buildTag,
+    'x-client-info': ci, 'x-client-status': '0', 'x-forwarded-for': '103.241.12.34',
+  };
+  if (token) h.Authorization = `Bearer ${token}`;
+  return h;
+}
+
+let probeToken = null;
+async function probeProxyFor200(proxy) {
+  try {
+    if (!probeToken) {
+      const loginPath = '/wefeed-mobile-bff/user-api/visitor-login';
+      const loginRes = await httpsViaProxy(proxy, `https://api6.aoneroom.com${loginPath}`, 'POST', buildProbeHeaders('POST', loginPath, '{}'), '{}', 4500);
+      if (loginRes.status === 200) {
+        const dec = JSON.parse(loginRes.text);
+        probeToken = dec?.data?.token || dec?.token || null;
+      }
+    }
+    if (!probeToken) return false;
+    const sp = '/wefeed-mobile-bff/subject-api/search/v2';
+    const sb = JSON.stringify({ keyword: 'Avatar', page: 1, perPage: 1, subjectType: 0 });
+    const res = await httpsViaProxy(proxy, `https://api6.aoneroom.com${sp}`, 'POST', buildProbeHeaders('POST', sp, sb, probeToken), sb, 4500);
+    return res.status === 200 && res.text.includes('"subjects"');
+  } catch {
+    return false;
+  }
+}
 
 const ALLOWED_HOSTS = new Set([
   'api6.aoneroom.com',
@@ -115,18 +168,21 @@ async function refreshProxies(forceFetch = false) {
       }
     }
 
-    // Probe a batch of candidates for CONNECT support until connectPool has >= 20
-    const batchSize = 35;
+    // Probe batches in parallel to stock verifiedGood (>= 6 proven 200 OK proxies on aoneroom.com)
+    const batchSize = 40;
     let rounds = 0;
-    while (connectPool.length < 20 && rawProxyList.length > 0 && rounds < 4) {
+    while (verifiedGood.length < 6 && rawProxyList.length > 0 && rounds < 6) {
       rounds++;
       const batch = rawProxyList.splice(0, batchSize);
       const checks = await Promise.all(
-        batch.map(async (p) => ((await testConnect(p)) ? p : null)),
+        batch.map(async (p) => {
+          const ok = await probeProxyFor200(p);
+          return ok ? p : null;
+        }),
       );
       for (const ok of checks) {
-        if (ok && !badProxies.has(ok.id) && !connectPool.some((x) => x.id === ok.id)) {
-          connectPool.push(ok);
+        if (ok && !badProxies.has(ok.id) && !verifiedGood.some((x) => x.id === ok.id)) {
+          verifiedGood.push(ok);
         }
       }
     }
@@ -346,9 +402,11 @@ async function requestWithRotatingProxies(targetUrl, method, headers, body) {
   return httpsDirect(targetUrl, method, headers, body, 6000);
 }
 
-// Kick off initial proxy pool warm-up on startup & keep refreshing every 10 minutes
+// Kick off initial proxy pool warm-up on startup & keep replenishing every 3 minutes
 refreshProxies(true).catch(() => {});
-setInterval(() => refreshProxies(false).catch(() => {}), 10 * 60 * 1000).unref();
+setInterval(() => {
+  if (verifiedGood.length < 6) refreshProxies(false).catch(() => {});
+}, 3 * 60 * 1000).unref();
 
 export default async function handler(req, res) {
   if (req.method === 'GET') {
