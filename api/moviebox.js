@@ -250,21 +250,49 @@ export async function handleSeasons(subjectId) {
   return out;
 }
 
+export async function handleVersions(subjectId) {
+  const cKey = `versions:${subjectId}`;
+  const cached = cacheGet(cKey);
+  if (cached) return cached;
+  const res = await mbRequest('GET', `/wefeed-mobile-bff/subject-api/get?subjectId=${encodeURIComponent(subjectId)}`);
+  const sub = res?.data?.subject || res?.data || {};
+  const dubs = Array.isArray(sub?.dubs) ? sub.dubs : [];
+  const versions = [];
+  const seen = new Set();
+  for (const d of dubs) {
+    const sid = String(d?.subjectId || d?.id || '');
+    const label = String(d?.lanName || d?.name || 'Original').trim() || 'Original';
+    if (!sid || seen.has(sid)) continue;
+    seen.add(sid);
+    versions.push({
+      subjectId: sid,
+      label,
+      isCurrent: sid === String(subjectId),
+      isArabic: isArabic(label),
+    });
+  }
+  versions.sort((a, b) => (b.isArabic - a.isArabic) || (b.isCurrent - a.isCurrent) || a.label.localeCompare(b.label));
+  if (versions.length > 0) cacheSet(cKey, versions, 30 * 60 * 1000);
+  return versions;
+}
+
 export async function handleDownloads(subjectId, se = 0, ep = 0) {
   const cKey = `dl:${subjectId}:${se}:${ep}`;
   const cached = cacheGet(cKey);
   if (cached) return cached;
 
   const v2Path = `/wefeed-mobile-bff/subject-api/resource/v2?subjectId=${encodeURIComponent(subjectId)}&page=1&perPage=20&all=0&startPosition=1&endPosition=1&pagerMode=2&resolution=0&se=${se}&epFrom=${ep}&epTo=${ep}&isVip=true`;
-  const v2 = await mbRequest('GET', v2Path);
-  let items = v2?.data?.list || [];
-  if (items.length === 0) {
-    const v1Path = (se > 0 || ep > 0)
-      ? `/wefeed-mobile-bff/subject-api/resource?subjectId=${encodeURIComponent(subjectId)}&se=${se}&ep=${ep}&page=1&perPage=20`
-      : `/wefeed-mobile-bff/subject-api/resource?subjectId=${encodeURIComponent(subjectId)}&page=1&perPage=20`;
-    const v1 = await mbRequest('GET', v1Path);
-    items = v1?.data?.list || [];
-  }
+  const v1Path = (se > 0 || ep > 0)
+    ? `/wefeed-mobile-bff/subject-api/resource?subjectId=${encodeURIComponent(subjectId)}&se=${se}&ep=${ep}&page=1&perPage=20`
+    : `/wefeed-mobile-bff/subject-api/resource?subjectId=${encodeURIComponent(subjectId)}&page=1&perPage=20`;
+
+  // Run resource/v2, resource (v1), and versions (dubs/languages) ALL in parallel!
+  const [v2, v1, versions] = await Promise.all([
+    mbRequest('GET', v2Path),
+    mbRequest('GET', v1Path),
+    handleVersions(subjectId),
+  ]);
+  const items = [...(v2?.data?.list || []), ...(v1?.data?.list || [])];
 
   const downloads = [];
   const subMap = {};
@@ -297,9 +325,9 @@ export async function handleDownloads(subjectId, se = 0, ep = 0) {
     for (const cap of r?.extCaptions || []) collectCaption(cap, subMap);
   }
 
-  // Resolve all /notice.mp4 items + ext-captions in parallel
+  // Resolve all /notice.mp4 items + ext-captions (up to 2 resource IDs) in parallel
   const tasks = [];
-  for (const [, meta] of [...needPos.entries()].slice(0, 5)) {
+  for (const [, meta] of [...needPos.entries()].slice(0, 6)) {
     tasks.push(
       mbRequest('GET', meta.path).then((resp) => {
         const cand = String(resp?.data?.list?.[0]?.resourceLink || resp?.data?.list?.[0]?.url || '').trim();
@@ -316,11 +344,13 @@ export async function handleDownloads(subjectId, se = 0, ep = 0) {
   }
   const uniqResIds = [...new Set(resIds)];
   if (Object.keys(subMap).length === 0 && uniqResIds.length > 0) {
-    tasks.push(
-      mbRequest('GET', `/wefeed-mobile-bff/subject-api/get-ext-captions?subjectId=${encodeURIComponent(subjectId)}&resourceId=${encodeURIComponent(uniqResIds[0])}`).then((resp) => {
-        for (const cap of resp?.data?.extCaptions || []) collectCaption(cap, subMap);
-      }),
-    );
+    for (const rid of uniqResIds.slice(0, 2)) {
+      tasks.push(
+        mbRequest('GET', `/wefeed-mobile-bff/subject-api/get-ext-captions?subjectId=${encodeURIComponent(subjectId)}&resourceId=${encodeURIComponent(rid)}`).then((resp) => {
+          for (const cap of resp?.data?.extCaptions || []) collectCaption(cap, subMap);
+        }),
+      );
+    }
   }
   if (tasks.length > 0) await Promise.all(tasks);
 
@@ -328,8 +358,8 @@ export async function handleDownloads(subjectId, se = 0, ep = 0) {
   const prio = Object.fromEntries(SUBTITLE_MAP.map((e, i) => [e[0], i]));
   const subtitles = Object.values(subMap).sort((a, b) => ((prio[a.code] ?? 99) - (prio[b.code] ?? 99)) || a.language.localeCompare(b.language));
 
-  const out = { subjectId, season: se, episode: ep, versions: [], downloads, subtitles };
-  if (downloads.length > 0) cacheSet(cKey, out, 10 * 60 * 1000);
+  const out = { subjectId, season: se, episode: ep, versions, downloads, subtitles };
+  if (downloads.length > 0) cacheSet(cKey, out, 15 * 60 * 1000);
   return out;
 }
 

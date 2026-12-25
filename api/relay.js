@@ -34,17 +34,31 @@ function buildProbeHeaders(method, path, body, token = null) {
 }
 
 let probeToken = null;
-async function probeProxyFor200(proxy) {
-  const t0 = Date.now();
+async function ensureProbeToken() {
+  if (probeToken) return probeToken;
+  const loginPath = '/wefeed-mobile-bff/user-api/visitor-login';
+  const batch = rawProxyList.splice(0, 15);
   try {
-    if (!probeToken) {
-      const loginPath = '/wefeed-mobile-bff/user-api/visitor-login';
-      const loginRes = await httpsViaProxy(proxy, `https://api6.aoneroom.com${loginPath}`, 'POST', buildProbeHeaders('POST', loginPath, '{}'), '{}', 3500);
-      if (loginRes.status === 200) {
-        const dec = JSON.parse(loginRes.text);
-        probeToken = dec?.data?.token || dec?.token || null;
-      }
-    }
+    const tok = await Promise.any(
+      batch.map(async (proxy) => {
+        const res = await httpsViaProxy(proxy, `https://api6.aoneroom.com${loginPath}`, 'POST', buildProbeHeaders('POST', loginPath, '{}'), '{}', 4000);
+        if (res.status === 200) {
+          const dec = JSON.parse(res.text);
+          const t = dec?.data?.token || dec?.token;
+          if (t) return t;
+        }
+        throw new Error('No token');
+      }),
+    );
+    probeToken = tok;
+    return tok;
+  } catch {
+    return null;
+  }
+}
+
+async function probeProxyFor200(proxy) {
+  try {
     if (!probeToken) return false;
     const sp = '/wefeed-mobile-bff/subject-api/search/v2';
     const sb = JSON.stringify({ keyword: 'Avatar', page: 1, perPage: 1, subjectType: 0 });
@@ -174,10 +188,12 @@ async function refreshProxies(forceFetch = false) {
       }
     }
 
-    // Probe batches in parallel to stock verifiedGood (>= 10 fast proven 200 OK proxies)
-    const batchSize = 45;
+    // Ensure probeToken once before batch probing so round 1 doesn't waste 45 probes
+    await ensureProbeToken();
+    // Probe batches in parallel to stock verifiedGood (>= 12 fast proven 200 OK proxies)
+    const batchSize = 50;
     let rounds = 0;
-    while (verifiedGood.length < 10 && rawProxyList.length > 0 && rounds < 6) {
+    while (verifiedGood.length < 12 && rawProxyList.length > 0 && rounds < 8) {
       rounds++;
       const batch = rawProxyList.splice(0, batchSize);
       const checks = await Promise.all(
@@ -395,11 +411,11 @@ export async function requestWithRotatingProxies(targetUrl, method, headers, bod
   return httpsDirect(targetUrl, method, headers, body, 6000);
 }
 
-// Kick off initial proxy pool warm-up on startup & keep replenishing every 3 minutes
+// Kick off initial proxy pool warm-up on startup & keep replenishing every 2 minutes
 refreshProxies(true).catch(() => {});
 setInterval(() => {
-  if (verifiedGood.length < 6) refreshProxies(false).catch(() => {});
-}, 3 * 60 * 1000).unref();
+  if (verifiedGood.length < 8) refreshProxies(false).catch(() => {});
+}, 2 * 60 * 1000).unref();
 
 export default async function handler(req, res) {
   if (req.method === 'GET') {
