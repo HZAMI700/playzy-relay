@@ -101,7 +101,13 @@ const PROXY_SOURCES = [
   'https://raw.githubusercontent.com/iplocate/free-proxy-list/main/protocols/http.txt',
   'https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/http/data.txt',
   'https://raw.githubusercontent.com/Thordata/awesome-free-proxy-list/main/proxies/http.txt',
+  'https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=10000&country=all&ssl=all&anonymity=all',
+  'https://freeproxyapi.com/full?key=pk_6wuiZVOqE0aSCQGEOPQS7KVJFlJG0XIo&scheme=http',
 ];
+
+const GEONODE_URL = 'https://proxylist.geonode.com/api/proxy-list?protocols=http&limit=300&page=1&sort_by=lastChecked&sort_type=desc';
+const PROXIFLY_API_KEY = process.env.PROXIFLY_API_KEY || '6VtEcCbaThNBeVvqug5hpAcfYLjxUxppoLTBgadRYKdB';
+let lastProxiflyCreditCall = 0;
 
 let rawProxyList = [];
 let connectPool = [];     // Proxies verified to CONNECT to aoneroom.com:443
@@ -181,8 +187,11 @@ async function refreshProxies(forceFetch = false) {
     if (forceFetch || rawProxyList.length < 50 || now - lastFetchAt > 15 * 60 * 1000) {
       const seen = new Set();
       const merged = [];
-      const results = await Promise.allSettled(PROXY_SOURCES.map((u) => fetchText(u, 8000)));
-      for (const r of results) {
+      const [textResults, geoText] = await Promise.all([
+        Promise.allSettled(PROXY_SOURCES.map((u) => fetchText(u, 8000))),
+        fetchText(GEONODE_URL, 8000).catch(() => null),
+      ]);
+      for (const r of textResults) {
         if (r.status !== 'fulfilled') continue;
         for (const line of r.value.split(/\r?\n/)) {
           const p = parseProxyLine(line);
@@ -191,6 +200,38 @@ async function refreshProxies(forceFetch = false) {
             merged.push(p);
           }
         }
+      }
+      if (geoText) {
+        try {
+          const geo = JSON.parse(geoText);
+          for (const item of geo?.data || []) {
+            const p = parseProxyLine(`${item?.ip}:${item?.port}`);
+            if (p && !seen.has(p.id) && !badProxies.has(p.id)) {
+              seen.add(p.id);
+              merged.push(p);
+            }
+          }
+        } catch {}
+      }
+      // Emergency fallback: use Proxifly.dev paid/free-credit API ONLY if verifiedGood < 2 and max once per 60m
+      if (verifiedGood.length < 2 && PROXIFLY_API_KEY && now - lastProxiflyCreditCall > 60 * 60 * 1000) {
+        lastProxiflyCreditCall = now;
+        try {
+          const pfText = await fetchText(
+            `https://api.proxifly.dev/proxy?apiKey=${encodeURIComponent(PROXIFLY_API_KEY)}&protocol=http&quantity=20`,
+            8000,
+          );
+          const pf = JSON.parse(pfText);
+          const arr = Array.isArray(pf) ? pf : [pf];
+          for (const item of arr) {
+            const raw = item?.proxy || (item?.ip && item?.port ? `${item.ip}:${item.port}` : '');
+            const p = parseProxyLine(String(raw));
+            if (p && !seen.has(p.id) && !badProxies.has(p.id)) {
+              seen.add(p.id);
+              merged.unshift(p);
+            }
+          }
+        } catch {}
       }
       if (merged.length > 0) {
         rawProxyList = shuffle(merged);
