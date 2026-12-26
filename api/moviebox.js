@@ -14,7 +14,7 @@ const ALLOWED_PROXY_HOSTS = [
 ];
 
 const SUBTITLE_MAP = [
-  ['ar', 'Arabic', ['ar', 'ara', 'arabic', 'عرب', 'العربية']],
+  ['ar', 'ترجمة عربية', ['ar', 'ara', 'arabic', 'عرب', 'العربية']],
   ['es', 'Spanish', ['es', 'spa', 'spanish', 'español', 'espanol']],
   ['en', 'English', ['en', 'eng', 'english']],
   ['ru', 'Russian', ['ru', 'rus', 'russian', 'русский']],
@@ -147,7 +147,14 @@ function collectCaption(cap, target) {
   const [code, display, isPriority] = normalizeSub(cap?.lanName || '', cap?.lan || '');
   const key = `${code}:${display}`;
   if (!target[key] || size > (target[key].size || 0)) {
-    target[key] = { code, language: display, nativeName: cap?.lanName || display, priority: isPriority, size, url };
+    target[key] = {
+      code,
+      language: display,
+      nativeName: code === 'ar' ? 'ترجمة عربية' : (cap?.lanName || display),
+      priority: isPriority,
+      size,
+      url,
+    };
   }
 }
 
@@ -196,11 +203,58 @@ export async function handleCatalog(limit = 100) {
   return items.slice(0, limit);
 }
 
-export async function handleSearch(query, page = 1, perPage = 20) {
-  if (!query || ADULT_RE.test(query)) return [];
-  const cKey = `search:${query.toLowerCase()}:${page}:${perPage}`;
-  const cached = cacheGet(cKey);
-  if (cached) return cached;
+function fetchJsonSimple(url, timeoutMs = 4000) {
+  return new Promise((resolve) => {
+    const req = https.get(url, { timeout: timeoutMs, headers: { 'User-Agent': 'Mozilla/5.0' } }, (res) => {
+      if (res.statusCode !== 200) { res.resume(); return resolve(null); }
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('error', () => resolve(null));
+      res.on('end', () => {
+        try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch { resolve(null); }
+      });
+    });
+    req.on('timeout', () => { req.destroy(); resolve(null); });
+    req.on('error', () => resolve(null));
+  });
+}
+
+async function suggestCorrectedTitle(query) {
+  const clean = query.trim();
+  const [g1, g2, tmdb] = await Promise.all([
+    fetchJsonSimple(`https://suggestqueries.google.com/complete/search?client=firefox&q=${encodeURIComponent(clean)}`),
+    fetchJsonSimple(`https://suggestqueries.google.com/complete/search?client=firefox&q=${encodeURIComponent(`${clean} movie`)}`),
+    fetchJsonSimple(`https://api.themoviedb.org/3/search/multi?api_key=498b29f7efdc400f8edc5cd67391a505&query=${encodeURIComponent(clean)}&include_adult=false`),
+  ]);
+
+  const candidates = [];
+  const stripNoise = (s) => String(s || '')
+    .replace(/\b(full\s+movie|movie|series|tv\s+show|tv\s+series|trailer|cast|download|watch\s+online|season\s+\d+|episode\s+\d+|20\d{2})\b/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (Array.isArray(g2?.[1])) {
+    for (const s of g2[1].slice(0, 3)) {
+      const c = stripNoise(s);
+      if (c && c.toLowerCase() !== clean.toLowerCase()) candidates.push(c);
+    }
+  }
+  if (Array.isArray(g1?.[1])) {
+    for (const s of g1[1].slice(0, 3)) {
+      const c = stripNoise(s);
+      if (c && c.toLowerCase() !== clean.toLowerCase()) candidates.push(c);
+    }
+  }
+  if (Array.isArray(tmdb?.results)) {
+    for (const r of tmdb.results.slice(0, 2)) {
+      const t = String(r?.title || r?.name || '').trim();
+      if (t && t.toLowerCase() !== clean.toLowerCase()) candidates.push(t);
+    }
+  }
+  return candidates[0] || null;
+}
+
+async function runMbSearch(query, page = 1, perPage = 20) {
   const body = JSON.stringify({ keyword: query, page, perPage, subjectType: 0 });
   const res = await mbRequest('POST', '/wefeed-mobile-bff/subject-api/search/v2', body);
   const items = [];
@@ -225,6 +279,28 @@ export async function handleSearch(query, page = 1, perPage = 20) {
       });
     }
   }
+  return items;
+}
+
+export async function handleSearch(query, page = 1, perPage = 20) {
+  if (!query || ADULT_RE.test(query)) return [];
+  const cKey = `search:${query.toLowerCase()}:${page}:${perPage}`;
+  const cached = cacheGet(cKey);
+  if (cached) return cached;
+
+  let items = await runMbSearch(query, page, perPage);
+
+  // Smart typo correction: if user misspelled the movie/series name, auto-correct and re-search
+  if (page === 1 && items.length < 2) {
+    const corrected = await suggestCorrectedTitle(query);
+    if (corrected && corrected.toLowerCase() !== query.toLowerCase()) {
+      const fixedItems = await runMbSearch(corrected, 1, perPage);
+      if (fixedItems.length > items.length) {
+        items = fixedItems;
+      }
+    }
+  }
+
   if (items.length > 0) cacheSet(cKey, items, 5 * 60 * 1000);
   return items;
 }
@@ -266,14 +342,18 @@ export async function handleVersions(subjectId) {
   const seen = new Set();
   for (const d of dubs) {
     const sid = String(d?.subjectId || d?.id || '');
-    const label = String(d?.lanName || d?.name || 'Original').trim() || 'Original';
+    const rawLabel = String(d?.lanName || d?.name || 'Original').trim() || 'Original';
     if (!sid || seen.has(sid)) continue;
     seen.add(sid);
+    const ar = isArabic(rawLabel);
+    const label = ar
+      ? (/dub|مدبلج/i.test(rawLabel) ? 'دبلجة عربية' : 'ترجمة عربية')
+      : rawLabel;
     versions.push({
       subjectId: sid,
       label,
       isCurrent: sid === String(subjectId),
-      isArabic: isArabic(label),
+      isArabic: ar,
     });
   }
   versions.sort((a, b) => (b.isArabic - a.isArabic) || (b.isCurrent - a.isCurrent) || a.label.localeCompare(b.label));
