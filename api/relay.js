@@ -19,7 +19,7 @@ function buildProbeHeaders(method, path, body, token = null) {
   const buildTag = `${stamp}.${crypto.createHash('md5').update(`${MB_CERT}oneroom${stamp}`).digest('hex')}`;
   const ci = JSON.stringify({
     package_name: 'com.community.oneroom', version_name: '4.0.01.0813.03', version_code: 50020119,
-    os: 'android', os_version: '13', install_ch: 'ps', device_id: 'a1b2c3d4e5f60718293a4b5c6d7e8f90',
+    os: 'android', os_version: '13', install_ch: 'ps', device_id: probeDevId,
     install_store: 'ps', gaid: '11111111-2222-4333-8444-555555555555', brand: 'Redmi', model: '23078RKD5C',
     system_language: 'en', net: 'NETWORK_WIFI', region: 'US', timezone: 'Europe/Paris', sp_code: '40401',
     'X-Play-Mode': '2', 'X-Client-Build': buildTag,
@@ -34,10 +34,15 @@ function buildProbeHeaders(method, path, body, token = null) {
 }
 
 let probeToken = null;
-async function ensureProbeToken() {
-  if (probeToken) return probeToken;
+let probeTokenExp = 0;
+let probeDevId = crypto.randomBytes(16).toString('hex');
+
+async function ensureProbeToken(force = false) {
+  if (!force && probeToken && probeTokenExp > Date.now()) return probeToken;
+  probeToken = null;
+  probeDevId = crypto.randomBytes(16).toString('hex');
   const loginPath = '/wefeed-mobile-bff/user-api/visitor-login';
-  const batch = rawProxyList.splice(0, 15);
+  const batch = rawProxyList.splice(0, 18);
   try {
     const tok = await Promise.any(
       batch.map(async (proxy) => {
@@ -51,6 +56,7 @@ async function ensureProbeToken() {
       }),
     );
     probeToken = tok;
+    probeTokenExp = Date.now() + 2 * 3600 * 1000;
     return tok;
   } catch {
     return null;
@@ -64,6 +70,11 @@ async function probeProxyFor200(proxy) {
     const sb = JSON.stringify({ keyword: 'Avatar', page: 1, perPage: 1, subjectType: 0 });
     const t1 = Date.now();
     const res = await httpsViaProxy(proxy, `https://api6.aoneroom.com${sp}`, 'POST', buildProbeHeaders('POST', sp, sb, probeToken), sb, 3500);
+    if (res.status === 401 || res.status === 441) {
+      probeToken = null;
+      probeTokenExp = 0;
+      return false;
+    }
     if (res.status === 200 && res.text.includes('"subjects"')) {
       proxy.latencyMs = Date.now() - t1;
       return true;

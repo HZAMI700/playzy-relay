@@ -38,9 +38,9 @@ function cacheSet(k, val, ttlMs) {
   memCache.set(k, { val, exp: Date.now() + ttlMs });
 }
 
-const devId = crypto.randomBytes(16).toString('hex');
-const gaid = crypto.randomUUID();
-const spoofIp = `103.241.${Math.floor(Math.random() * 250) + 1}.${Math.floor(Math.random() * 250) + 1}`;
+let devId = crypto.randomBytes(16).toString('hex');
+let gaid = crypto.randomUUID();
+let spoofIp = `103.241.${Math.floor(Math.random() * 250) + 1}.${Math.floor(Math.random() * 250) + 1}`;
 let cachedToken = null;
 let tokenExp = 0;
 
@@ -84,6 +84,11 @@ function mbHeaders(method, urlStr, body = null, token = null) {
 
 async function getToken(force = false) {
   if (!force && cachedToken && tokenExp > Date.now()) return cachedToken;
+  if (force) {
+    devId = crypto.randomBytes(16).toString('hex');
+    gaid = crypto.randomUUID();
+    spoofIp = `103.241.${Math.floor(Math.random() * 250) + 1}.${Math.floor(Math.random() * 250) + 1}`;
+  }
   for (const host of MB_HOSTS.slice(0, 2)) {
     try {
       const url = `${host}/wefeed-mobile-bff/user-api/visitor-login`;
@@ -93,7 +98,7 @@ async function getToken(force = false) {
         const tok = dec?.data?.token || dec?.token;
         if (tok) {
           cachedToken = tok;
-          tokenExp = Date.now() + 10 * 3600 * 1000;
+          tokenExp = Date.now() + 2 * 3600 * 1000;
           return tok;
         }
       }
